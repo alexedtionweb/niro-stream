@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -226,7 +227,7 @@ func defaultToolSchemaValidator() ToolSchemaValidator {
 		if len(args) > 0 && !niro.JSONValid(args) {
 			return fmt.Errorf("tool args are not valid JSON")
 		}
-		if len(schema) == 0 || len(args) == 0 {
+		if len(schema) == 0 {
 			return nil
 		}
 
@@ -243,22 +244,49 @@ func defaultToolSchemaValidator() ToolSchemaValidator {
 		if !ok {
 			return nil
 		}
-
-		var payload map[string]any
-		if err := niro.JSONUnmarshal(args, &payload); err != nil {
-			return fmt.Errorf("invalid args json: %w", err)
+		if len(reqList) == 0 {
+			return nil
 		}
+
+		payload := map[string]any{}
+		if len(args) > 0 {
+			if err := niro.JSONUnmarshal(args, &payload); err != nil {
+				return fmt.Errorf("invalid args json: %w", err)
+			}
+		}
+		props, _ := s["properties"].(map[string]any)
 		for _, item := range reqList {
 			k, ok := item.(string)
 			if !ok {
 				continue
 			}
-			if _, exists := payload[k]; !exists {
+			v, exists := payload[k]
+			if !exists || v == nil || isBlankToolArg(props, k, v) {
 				return fmt.Errorf("missing required field %q", k)
 			}
 		}
 		return nil
 	})
+}
+
+func isBlankToolArg(props map[string]any, key string, v any) bool {
+	s, ok := v.(string)
+	if !ok {
+		return false
+	}
+	if strings.TrimSpace(s) != "" {
+		return false
+	}
+	// Treat empty strings as missing for string-typed required properties.
+	if props == nil {
+		return true
+	}
+	p, _ := props[key].(map[string]any)
+	if p == nil {
+		return true
+	}
+	t, _ := p["type"].(string)
+	return t == "" || t == "string"
 }
 
 // Toolset provides a Genkit-like abstraction over tool declaration,

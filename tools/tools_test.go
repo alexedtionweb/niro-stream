@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -979,6 +980,333 @@ func TestToolValidateNameFormatPropagates(t *testing.T) {
 // ToolChoice reset between rounds
 // ---------------------------------------------------------------------------
 
+func TestRequireToolCallRetriesAfterSkip(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	executor := tools.ToolExecutorFunc(func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+		return `{"place":"Madrid","temperature_c":18}`, nil
+	})
+
+	var calls atomic.Int32
+	mock := niro.ProviderFunc(func(ctx context.Context, req *niro.Request) (*niro.Stream, error) {
+		n := calls.Add(1)
+		s, em := niro.NewStream(4)
+		go func() {
+			defer em.Close()
+			switch n {
+			case 1:
+				// Invent weather — must be withheld and retried.
+				_ = em.Emit(ctx, niro.TextFrame("Madrid is sunny and 30C."))
+			case 2:
+				if req.ToolChoice != niro.ToolChoiceRequired {
+					t.Errorf("retry tool_choice=%s want required", req.ToolChoice)
+				}
+				_ = em.Emit(ctx, niro.Frame{Kind: niro.KindToolCall, Tool: &niro.ToolCall{
+					ID: "c1", Name: "weather", Args: json.RawMessage(`{"place":"Madrid"}`),
+				}})
+			default:
+				_ = em.Emit(ctx, niro.TextFrame("Madrid is 18C."))
+			}
+		}()
+		return s, nil
+	})
+
+	loop := tools.NewToolLoopWithOptions(executor, tools.ToolStreamOptions{
+		MaxRounds:       4,
+		RequireToolCall: true,
+		EmitToolResults: true,
+	})
+	req := &niro.Request{
+		Messages:   []niro.Message{niro.UserText("weather in Madrid")},
+		Tools:      []niro.Tool{{Name: "weather", Description: "weather", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		ToolChoice: niro.ToolChoiceRequired,
+	}
+	stream, err := loop.GenerateWithTools(ctx, mock, req)
+	assertNoError(t, err)
+
+	var sawTool, sawFinal bool
+	var leakedInvent bool
+	for stream.Next(ctx) {
+		fr := stream.Frame()
+		switch fr.Kind {
+		case niro.KindText:
+			if strings.Contains(fr.Text, "30C") {
+				leakedInvent = true
+			}
+			if strings.Contains(fr.Text, "18C") {
+				sawFinal = true
+			}
+		case niro.KindToolCall:
+			sawTool = true
+		}
+	}
+	assertNoError(t, stream.Err())
+	assertTrue(t, sawTool)
+	assertTrue(t, sawFinal)
+	assertTrue(t, !leakedInvent)
+	assertTrue(t, calls.Load() >= 3)
+}
+
+func TestRequireToolCallFailsAfterTwoSkips(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	executor := tools.ToolExecutorFunc(func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+		return "ok", nil
+	})
+	mock := niro.ProviderFunc(func(ctx context.Context, req *niro.Request) (*niro.Stream, error) {
+		s, em := niro.NewStream(2)
+		go func() {
+			defer em.Close()
+			_ = em.Emit(ctx, niro.TextFrame("invented answer"))
+		}()
+		return s, nil
+	})
+	loop := tools.NewToolLoopWithOptions(executor, tools.ToolStreamOptions{
+		MaxRounds:       4,
+		RequireToolCall: true,
+	})
+	stream, err := loop.GenerateWithTools(ctx, mock, &niro.Request{
+		Messages:   []niro.Message{niro.UserText("weather")},
+		Tools:      []niro.Tool{{Name: "weather", Description: "w", Parameters: json.RawMessage(`{}`)}},
+		ToolChoice: niro.ToolChoiceRequired,
+	})
+	assertNoError(t, err)
+	for stream.Next(ctx) {
+	}
+	err = stream.Err()
+	assertTrue(t, err != nil)
+	assertTrue(t, strings.Contains(err.Error(), "skipped required tool"))
+}
+
+func TestRequireTextWithToolsRetriesSilentToolRound(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var execs atomic.Int32
+	executor := tools.ToolExecutorFunc(func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+		execs.Add(1)
+		return `{"ok":true}`, nil
+	})
+
+	var calls atomic.Int32
+	mock := niro.ProviderFunc(func(ctx context.Context, req *niro.Request) (*niro.Stream, error) {
+		n := calls.Add(1)
+		s, em := niro.NewStream(4)
+		go func() {
+			defer em.Close()
+			switch n {
+			case 1:
+				// Silent tool call — must not execute; retry.
+				_ = em.Emit(ctx, niro.Frame{Kind: niro.KindToolCall, Tool: &niro.ToolCall{
+					ID: "c1", Name: "look", Args: json.RawMessage(`{"question":"screen"}`),
+				}})
+			case 2:
+				_ = em.Emit(ctx, niro.TextFrame("One sec—checking the screen."))
+				_ = em.Emit(ctx, niro.Frame{Kind: niro.KindToolCall, Tool: &niro.ToolCall{
+					ID: "c2", Name: "look", Args: json.RawMessage(`{"question":"screen"}`),
+				}})
+			default:
+				_ = em.Emit(ctx, niro.TextFrame("Two people on a dock."))
+			}
+		}()
+		return s, nil
+	})
+
+	loop := tools.NewToolLoopWithOptions(executor, tools.ToolStreamOptions{
+		MaxRounds:            4,
+		RequireTextWithTools: true,
+		EmitToolResults:      true,
+		Parallel:             true,
+	})
+	stream, err := loop.GenerateWithTools(ctx, mock, &niro.Request{
+		Messages:   []niro.Message{niro.UserText("what do you see")},
+		Tools:      []niro.Tool{{Name: "look", Description: "look", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		ToolChoice: niro.ToolChoiceAuto,
+	})
+	assertNoError(t, err)
+
+	var texts []string
+	var sawTool bool
+	for stream.Next(ctx) {
+		fr := stream.Frame()
+		switch fr.Kind {
+		case niro.KindText:
+			texts = append(texts, fr.Text)
+		case niro.KindToolCall:
+			sawTool = true
+		}
+	}
+	assertNoError(t, stream.Err())
+	assertTrue(t, sawTool)
+	assertTrue(t, execs.Load() == 1) // silent round must not execute
+	joined := strings.Join(texts, "")
+	assertTrue(t, strings.Contains(joined, "One sec"))
+	assertTrue(t, strings.Contains(joined, "dock"))
+	assertTrue(t, calls.Load() >= 3)
+}
+
+func TestRequireTextWithToolsProceedsAfterTwoSilentRounds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var execs atomic.Int32
+	executor := tools.ToolExecutorFunc(func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+		execs.Add(1)
+		return "ok", nil
+	})
+	var calls atomic.Int32
+	mock := niro.ProviderFunc(func(ctx context.Context, req *niro.Request) (*niro.Stream, error) {
+		n := calls.Add(1)
+		s, em := niro.NewStream(2)
+		go func() {
+			defer em.Close()
+			if n <= 2 {
+				_ = em.Emit(ctx, niro.Frame{Kind: niro.KindToolCall, Tool: &niro.ToolCall{
+					ID: fmt.Sprintf("c%d", n), Name: "look", Args: json.RawMessage(`{}`),
+				}})
+				return
+			}
+			_ = em.Emit(ctx, niro.TextFrame("done"))
+		}()
+		return s, nil
+	})
+	loop := tools.NewToolLoopWithOptions(executor, tools.ToolStreamOptions{
+		MaxRounds:            4,
+		RequireTextWithTools: true,
+	})
+	stream, err := loop.GenerateWithTools(ctx, mock, &niro.Request{
+		Messages:   []niro.Message{niro.UserText("look")},
+		Tools:      []niro.Tool{{Name: "look", Description: "l", Parameters: json.RawMessage(`{}`)}},
+		ToolChoice: niro.ToolChoiceAuto,
+	})
+	assertNoError(t, err)
+	for stream.Next(ctx) {
+	}
+	assertNoError(t, stream.Err())
+	assertTrue(t, execs.Load() >= 1)
+	assertTrue(t, calls.Load() >= 3)
+}
+
+func TestRequireTextWithToolsEarlyStartsAfterPreamble(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	started := make(chan struct{})
+	executor := tools.ToolExecutorFunc(func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+		close(started)
+		return `{"ok":true}`, nil
+	})
+	mock := niro.ProviderFunc(func(ctx context.Context, req *niro.Request) (*niro.Stream, error) {
+		s, em := niro.NewStream(4)
+		go func() {
+			defer em.Close()
+			_ = em.Emit(ctx, niro.TextFrame("One sec."))
+			_ = em.Emit(ctx, niro.Frame{Kind: niro.KindToolCall, Tool: &niro.ToolCall{
+				ID: "c1", Name: "look", Args: json.RawMessage(`{}`),
+			}})
+			// Stall the stream: tool must already be running before this returns.
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+			}
+			_ = em.Emit(ctx, niro.TextFrame("")) // keep stream open until tool started
+		}()
+		return s, nil
+	})
+	// Second generate after tool results.
+	var calls atomic.Int32
+	mock2 := niro.ProviderFunc(func(ctx context.Context, req *niro.Request) (*niro.Stream, error) {
+		if calls.Add(1) == 1 {
+			return mock.Generate(ctx, req)
+		}
+		s, em := niro.NewStream(2)
+		go func() {
+			defer em.Close()
+			_ = em.Emit(ctx, niro.TextFrame("Done."))
+		}()
+		return s, nil
+	})
+	loop := tools.NewToolLoopWithOptions(executor, tools.ToolStreamOptions{
+		MaxRounds:            3,
+		RequireTextWithTools: true,
+		EmitToolResults:      true,
+		Parallel:             true,
+	})
+	stream, err := loop.GenerateWithTools(ctx, mock2, &niro.Request{
+		Messages:   []niro.Message{niro.UserText("look")},
+		Tools:      []niro.Tool{{Name: "look", Description: "l", Parameters: json.RawMessage(`{}`)}},
+		ToolChoice: niro.ToolChoiceAuto,
+	})
+	assertNoError(t, err)
+	for stream.Next(ctx) {
+	}
+	assertNoError(t, stream.Err())
+	select {
+	case <-started:
+	default:
+		t.Fatal("tool did not start before stream finished")
+	}
+}
+
+func TestRequireTextWithToolsHappyPath(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var execs atomic.Int32
+	executor := tools.ToolExecutorFunc(func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+		execs.Add(1)
+		return `{"ok":true}`, nil
+	})
+	var calls atomic.Int32
+	mock := niro.ProviderFunc(func(ctx context.Context, req *niro.Request) (*niro.Stream, error) {
+		n := calls.Add(1)
+		s, em := niro.NewStream(4)
+		go func() {
+			defer em.Close()
+			if n == 1 {
+				_ = em.Emit(ctx, niro.TextFrame("Bringing Vitória in."))
+				_ = em.Emit(ctx, niro.Frame{Kind: niro.KindToolCall, Tool: &niro.ToolCall{
+					ID: "c1", Name: "invite", Args: json.RawMessage(`{"who":["agent/vitoria"]}`),
+				}})
+				return
+			}
+			_ = em.Emit(ctx, niro.TextFrame("She's seated."))
+		}()
+		return s, nil
+	})
+	loop := tools.NewToolLoopWithOptions(executor, tools.ToolStreamOptions{
+		MaxRounds:            3,
+		RequireTextWithTools: true,
+		EmitToolResults:      true,
+	})
+	stream, err := loop.GenerateWithTools(ctx, mock, &niro.Request{
+		Messages:   []niro.Message{niro.UserText("bring victoria")},
+		Tools:      []niro.Tool{{Name: "invite", Description: "invite", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		ToolChoice: niro.ToolChoiceAuto,
+	})
+	assertNoError(t, err)
+	var sawPreamble, sawFinal, sawTool bool
+	for stream.Next(ctx) {
+		fr := stream.Frame()
+		switch fr.Kind {
+		case niro.KindText:
+			if strings.Contains(fr.Text, "Bringing") {
+				sawPreamble = true
+			}
+			if strings.Contains(fr.Text, "seated") {
+				sawFinal = true
+			}
+		case niro.KindToolCall:
+			sawTool = true
+		}
+	}
+	assertNoError(t, stream.Err())
+	assertTrue(t, sawPreamble && sawTool && sawFinal)
+	assertTrue(t, execs.Load() == 1)
+}
+
 func TestToolChoiceRequiredResetAfterFirstRound(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1026,15 +1354,10 @@ func TestToolChoiceRequiredResetAfterFirstRound(t *testing.T) {
 	}
 	assertNoError(t, stream.Err())
 
-	// Round 0 should use the original ToolChoice (required).
-	// Round 1+ should have been reset to auto.
+	// Round 0 keeps required; after tools, synthesis is forced to none.
 	assertTrue(t, len(roundChoices) >= 2)
 	assertEqual(t, roundChoices[0], niro.ToolChoiceRequired)
-	for i := 1; i < len(roundChoices); i++ {
-		tc := roundChoices[i]
-		isAutoOrEmpty := tc == niro.ToolChoiceAuto || tc == ""
-		assertTrue(t, isAutoOrEmpty)
-	}
+	assertEqual(t, roundChoices[1], niro.ToolChoiceNone)
 }
 
 func TestToolChoiceFuncResetAfterFirstRound(t *testing.T) {
@@ -1078,8 +1401,8 @@ func TestToolChoiceFuncResetAfterFirstRound(t *testing.T) {
 
 	assertTrue(t, len(roundChoices) >= 2)
 	assertEqual(t, roundChoices[0], forcedChoice)
-	// Round 1 must not force the tool anymore.
-	assertEqual(t, roundChoices[1], niro.ToolChoiceAuto)
+	// After tools, synthesis round must be text-only.
+	assertEqual(t, roundChoices[1], niro.ToolChoiceNone)
 }
 
 // ---------------------------------------------------------------------------

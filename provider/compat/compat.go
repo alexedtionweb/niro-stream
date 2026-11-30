@@ -19,6 +19,21 @@
 //	})
 //
 // Decide uses [niro.DecideViaChat] (JSON chat) — suitable for Ollama.
+//
+// # Thinking / reasoning
+//
+// When [niro.Options.ThinkingBudget] is set, requests send reasoning_effort:
+// 0 → none, ≤1024 → low, ≤8192 → medium, otherwise high.
+// That disables hidden “thinking” on Ollama-compat CAPABILITY models so max_tokens
+// is spent on visible content and tool calls instead of empty finish=length replies.
+//
+// When [niro.Options.ContextWindow] > 0, requests set options.num_ctx (Ollama) so the
+// host uses the model's real window instead of a small server default (often 4096).
+//
+// # Tool streams
+//
+// Tool-call deltas are flushed on any terminal finish_reason (not only tool_calls),
+// and request ToolChoice is forwarded so callers can force text after tool rounds.
 package compat
 
 import (
@@ -216,8 +231,15 @@ func consume(ctx context.Context, body io.ReadCloser, out *niro.Emitter) {
 			tools[tc.Index].Args.WriteString(tc.Function.Arguments)
 		}
 
-		if choice.FinishReason != nil && *choice.FinishReason == "tool_calls" {
+		// Flush pending tool calls on any terminal finish reason. Some OpenAI-
+		// compatible servers (notably Ollama) hit max_tokens mid tool-call and
+		// report finish_reason=length instead of tool_calls — dropping those
+		// calls left callers with empty text and no KindToolCall frames.
+		if choice.FinishReason != nil && len(tools) > 0 {
 			for i := range tools {
+				if tools[i].Name == "" && tools[i].ID == "" && tools[i].Args.Len() == 0 {
+					continue
+				}
 				frame := niro.ToolCallFrame(&niro.ToolCall{
 					ID:   tools[i].ID,
 					Name: tools[i].Name,
@@ -264,6 +286,18 @@ func buildRequest(model string, req *niro.Request) chatRequest {
 		Stop:          req.Options.Stop,
 	}
 
+	// Ollama OpenAI-compat: reasoning_effort=none disables CAPABILITY thinking.
+	// Without this, thinking models burn max_tokens on hidden reasoning and often
+	// return empty content (finish=length) with no KindText frames.
+	if req.Options.ThinkingBudget != nil {
+		cr.ReasoningEffort = reasoningEffort(*req.Options.ThinkingBudget)
+	}
+	// Ollama (and some OpenAI-compat hosts) default to a small context (often 4k)
+	// unless options.num_ctx is set — map ContextWindow so 128k models can be used.
+	if req.Options.ContextWindow > 0 {
+		cr.Options = map[string]any{"num_ctx": req.Options.ContextWindow}
+	}
+
 	msgs := req.EffectiveMessages()
 	for _, msg := range msgs {
 		cr.Messages = append(cr.Messages, convertMessage(msg))
@@ -275,6 +309,22 @@ func buildRequest(model string, req *niro.Request) chatRequest {
 		ct.Function.Description = tool.Description
 		ct.Function.Parameters = tool.Parameters
 		cr.Tools = append(cr.Tools, ct)
+	}
+
+	switch req.ToolChoice {
+	case "":
+		// omit
+	case niro.ToolChoiceAuto, niro.ToolChoiceNone, niro.ToolChoiceRequired:
+		cr.ToolChoice = string(req.ToolChoice)
+	default:
+		if name := strings.TrimPrefix(string(req.ToolChoice), niro.ToolChoiceFuncPrefix); name != "" && name != string(req.ToolChoice) {
+			cr.ToolChoice = map[string]any{
+				"type":     "function",
+				"function": map[string]string{"name": name},
+			}
+		} else {
+			cr.ToolChoice = string(req.ToolChoice)
+		}
 	}
 
 	switch req.ResponseFormat {
@@ -393,17 +443,19 @@ func audioFormat(mime string) string {
 // --- JSON types ---
 
 type chatRequest struct {
-	Model          string              `json:"model"`
-	Messages       []chatMessage       `json:"messages"`
-	Stream         bool                `json:"stream"`
-	StreamOptions  *streamOptions      `json:"stream_options,omitempty"`
-	Tools          []chatTool          `json:"tools,omitempty"`
-	MaxTokens      int                 `json:"max_tokens,omitempty"`
-	Temperature    *float64            `json:"temperature,omitempty"`
-	TopP           *float64            `json:"top_p,omitempty"`
-	Stop           []string            `json:"stop,omitempty"`
-	ToolChoice     string              `json:"tool_choice,omitempty"`
-	ResponseFormat *chatResponseFormat `json:"response_format,omitempty"`
+	Model           string              `json:"model"`
+	Messages        []chatMessage       `json:"messages"`
+	Stream          bool                `json:"stream"`
+	StreamOptions   *streamOptions      `json:"stream_options,omitempty"`
+	Tools           []chatTool          `json:"tools,omitempty"`
+	MaxTokens       int                 `json:"max_tokens,omitempty"`
+	Temperature     *float64            `json:"temperature,omitempty"`
+	TopP            *float64            `json:"top_p,omitempty"`
+	Stop            []string            `json:"stop,omitempty"`
+	ToolChoice      any                 `json:"tool_choice,omitempty"`
+	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
+	ResponseFormat  *chatResponseFormat `json:"response_format,omitempty"`
+	Options         map[string]any      `json:"options,omitempty"` // Ollama: num_ctx, etc.
 }
 
 type chatResponseFormat struct {
@@ -496,4 +548,17 @@ type toolAccum struct {
 	ID   string
 	Name string
 	Args strings.Builder
+}
+
+func reasoningEffort(budget int) string {
+	switch {
+	case budget <= 0:
+		return "none"
+	case budget <= 1024:
+		return "low"
+	case budget <= 8192:
+		return "medium"
+	default:
+		return "high"
+	}
 }

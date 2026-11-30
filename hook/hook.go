@@ -209,6 +209,13 @@ func WrapStream(ctx context.Context, src *niro.Stream, h Hook, model string, sta
 			mergeUsage(&usage, &resp.Usage)
 		}
 
+		// KindUsage is consumed by src.Next and never reaches emitter.Emit above.
+		// Re-emit so outer callers (e.g. Agent.Run) see stream.Usage().
+		if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.TotalTokens > 0 {
+			uCopy := usage
+			_ = emitter.Emit(ctx, niro.UsageFrame(&uCopy))
+		}
+
 		h.OnGenerateEnd(ctx, GenerateEndInfo{
 			Model:        finalModel,
 			Usage:        usage,

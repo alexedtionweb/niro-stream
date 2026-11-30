@@ -99,6 +99,7 @@ Niro uses a **plugin model**: the core (`github.com/alexedtionweb/niro-stream`) 
 | VAD and turn models | `github.com/alexedtionweb/niro-stream/provider/audiomodel`      | `go get github.com/alexedtionweb/niro-stream/provider/audiomodel`        | HTTP client for a VAD model and a turn-detection model                        |
 | Agent plugin      | `github.com/alexedtionweb/niro-stream/plugin/agent`       | `go get github.com/alexedtionweb/niro-stream/plugin/agent`       | optional component-based agent runtime                                        |
 | Agent DSL plugin  | `github.com/alexedtionweb/niro-stream/plugin/dsl`          | `go get github.com/alexedtionweb/niro-stream/plugin/dsl`         | parse/validate/compile agent + workflow JSON; Runner with RunContext, Fan/Race/Sequence |
+| Flow judge        | `github.com/alexedtionweb/niro-stream/plugin/flowjudge`    | `go get github.com/alexedtionweb/niro-stream/plugin/flowjudge`  | live room Simulate + LLM-as-judge (ADSL via `adsl.FlowJudgeRunner`) |
 
 ```go
 // OpenAI — go get github.com/alexedtionweb/niro-stream/provider/openai

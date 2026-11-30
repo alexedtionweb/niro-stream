@@ -130,6 +130,10 @@ type Options struct {
 	// When MaxTokens is set on a thinking model, the thinking budget is deducted
 	// from MaxTokens; set ThinkingBudget explicitly to avoid truncated output.
 	ThinkingBudget *int
+	// ContextWindow is the model context size in tokens (e.g. Ollama num_ctx).
+	// 0 = provider/server default. Set this to the model's real window so hosts
+	// that default to 4k (Ollama) do not reject larger prompts.
+	ContextWindow int
 	// Cache configures provider-agnostic input cache intent.
 	// Nil means cache is disabled with zero hot-path overhead.
 	Cache *CacheOptions
