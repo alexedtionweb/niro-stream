@@ -260,7 +260,7 @@ func consume(
 		// Complete tool call detection via accumulator
 		if tool, ok := acc.JustFinishedToolCall(); ok {
 			tc := &niro.ToolCall{
-				ID:   tool.Id,
+				ID:   tool.ID,
 				Name: tool.Name,
 				Args: json.RawMessage(tool.Arguments),
 			}
@@ -354,7 +354,7 @@ func buildParams(model string, req *niro.Request) oai.ChatCompletionNewParams {
 	}
 	if len(req.Options.Stop) > 0 {
 		params.Stop = oai.ChatCompletionNewParamsStopUnion{
-			OfChatCompletionNewsStopArray: req.Options.Stop,
+			OfStringArray: req.Options.Stop,
 		}
 	}
 

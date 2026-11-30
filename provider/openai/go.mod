@@ -4,7 +4,7 @@ go 1.23.0
 
 require (
 	github.com/alexedtionweb/niro-stream v0.0.0
-	github.com/openai/openai-go v0.1.0-beta.10
+	github.com/openai/openai-go v1.12.0
 )
 
 require (

@@ -3,6 +3,7 @@ package compat_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -158,6 +159,99 @@ func TestCompatProviderToolCalls(t *testing.T) {
 	_ = niro.JSONUnmarshal(frames[0].Tool.Args, &args)
 	if args["city"] != "NYC" {
 		t.Errorf("tool args city: got %q, want %q", args["city"], "NYC")
+	}
+}
+
+func TestCompatReasoningEffortNone(t *testing.T) {
+	t.Parallel()
+
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"x\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	zero := 0
+	stream, err := compat.New(srv.URL, "").Generate(context.Background(), &niro.Request{
+		Model:    "m",
+		Messages: []niro.Message{niro.UserText("oi")},
+		Options:  niro.Options{ThinkingBudget: &zero},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = niro.CollectText(context.Background(), stream)
+	if !strings.Contains(string(gotBody), `"reasoning_effort":"none"`) {
+		t.Fatalf("expected reasoning_effort=none in body, got %s", gotBody)
+	}
+}
+
+func TestCompatProviderNumCtx(t *testing.T) {
+	t.Parallel()
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"x\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	stream, err := compat.New(srv.URL, "").Generate(context.Background(), &niro.Request{
+		Model:    "m",
+		Messages: []niro.Message{niro.UserText("oi")},
+		Options:  niro.Options{ContextWindow: 131072},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = niro.CollectText(context.Background(), stream)
+	if !strings.Contains(string(gotBody), `"num_ctx":131072`) {
+		t.Fatalf("expected options.num_ctx in body, got %s", gotBody)
+	}
+}
+
+func TestCompatProviderToolCallsFinishLength(t *testing.T) {
+	t.Parallel()
+
+	// Ollama-style: tool-call deltas then finish_reason=length (hit max_tokens).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`{"id":"r","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}`,
+			`{"id":"r","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"SP\"}"}}]},"finish_reason":null}]}`,
+			`{"id":"r","model":"m","choices":[{"delta":{},"finish_reason":"length"}]}`,
+		}
+		for _, c := range chunks {
+			fmt.Fprintf(w, "data: %s\n\n", c)
+			flusher.Flush()
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	stream, err := compat.New(srv.URL, "").Generate(ctx, &niro.Request{
+		Model:    "m",
+		Messages: []niro.Message{niro.UserText("weather?")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames, err := niro.Collect(ctx, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 1 || frames[0].Kind != niro.KindToolCall {
+		t.Fatalf("expected flushed tool_call on finish=length, got %#v", frames)
+	}
+	if frames[0].Tool.Name != "get_weather" {
+		t.Fatalf("name=%q", frames[0].Tool.Name)
 	}
 }
 
